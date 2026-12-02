@@ -7,6 +7,12 @@ pub type Passwords = std::collections::HashMap<String, Zeroizing<String>>;
 pub const MIN_CACHE_SECONDS: u16 = 1;
 pub const MAX_CACHE_SECONDS: u16 = 30;
 pub const DEFAULT_CACHE_SECONDS: u16 = 7;
+pub const DEFAULT_DISK_CACHE_MB: u32 = 500;
+pub const MIN_DISK_CACHE_MB: u32 = 1;
+pub const MAX_DISK_CACHE_MB: u32 = 100_000;
+pub const DEFAULT_EXPORT_MINUTES: u16 = 60;
+pub const MIN_EXPORT_MINUTES: u16 = 1;
+pub const MAX_EXPORT_MINUTES: u16 = 1_440;
 pub const FILE_NAME: &str = "configs.json";
 const LEGACY_NAME: &str = "equipamentos.json";
 
@@ -14,10 +20,22 @@ fn default_cache_seconds() -> u16 {
     DEFAULT_CACHE_SECONDS
 }
 
+fn default_disk_cache_mb() -> u32 {
+    DEFAULT_DISK_CACHE_MB
+}
+
+fn default_export_minutes() -> u16 {
+    DEFAULT_EXPORT_MINUTES
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Config<T> {
     #[serde(default = "default_cache_seconds")]
     pub playback_cache_seconds: u16,
+    #[serde(default = "default_disk_cache_mb")]
+    pub playback_disk_cache_mb: u32,
+    #[serde(default = "default_export_minutes")]
+    pub export_max_minutes: u16,
     pub equipment: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passwords: Option<Passwords>,
@@ -27,6 +45,8 @@ impl<T> Config<T> {
     pub fn new(equipment: T, playback_cache_seconds: u16) -> Self {
         Self {
             playback_cache_seconds,
+            playback_disk_cache_mb: DEFAULT_DISK_CACHE_MB,
+            export_max_minutes: DEFAULT_EXPORT_MINUTES,
             equipment,
             passwords: None,
         }
@@ -82,6 +102,12 @@ pub fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<Config<Vec<T>>, String>
             config.playback_cache_seconds = config
                 .playback_cache_seconds
                 .clamp(MIN_CACHE_SECONDS, MAX_CACHE_SECONDS);
+            config.playback_disk_cache_mb = config
+                .playback_disk_cache_mb
+                .clamp(MIN_DISK_CACHE_MB, MAX_DISK_CACHE_MB);
+            config.export_max_minutes = config
+                .export_max_minutes
+                .clamp(MIN_EXPORT_MINUTES, MAX_EXPORT_MINUTES);
             Ok(config)
         }
         Err(_) => Err("Não foi possível ler o arquivo de configuração.".into()),

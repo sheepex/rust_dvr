@@ -220,6 +220,7 @@ impl Interval {
         Ok(Self { start, end })
     }
 
+    #[cfg(test)]
     pub fn url_at(
         self,
         base: Url,
@@ -381,7 +382,7 @@ fn url(
     Interval::new(start, end)?.url_at(base, brand, channel, 0)
 }
 
-fn url_for_times(
+pub fn url_for_times(
     base: Url,
     brand: crate::Brand,
     channel: u32,

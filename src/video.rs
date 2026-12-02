@@ -14,6 +14,9 @@ mod hik;
 #[path = "playback_buffer.rs"]
 mod playback_buffer;
 pub use playback_buffer::PlaybackBuffer;
+#[path = "playback_cache.rs"]
+mod playback_cache;
+pub use playback_cache::DiskCache;
 
 pub struct Frame {
     pub width: usize,
@@ -394,12 +397,17 @@ async fn send_frame(
     frames: &SyncSender<Event>,
     ctx: &Option<eframe::egui::Context>,
     mut image: Frame,
-    timestamp: retina::Timestamp,
+    elapsed: f64,
     playback: Option<&PlaybackTiming>,
+    from: f64,
 ) -> bool {
     if let Some(playback) = playback {
         // RTP uses the playback clock; Scale relates it to the recording position.
-        image.recording_elapsed = Some(playback.origin + timestamp.elapsed_secs() * playback.rate);
+        let position = playback.origin + elapsed * playback.rate;
+        if position < from {
+            return true;
+        }
+        image.recording_elapsed = Some(position);
         playback.buffer.push(image).await;
         if let Some(ctx) = ctx {
             ctx.request_repaint();
@@ -426,6 +434,18 @@ pub struct PlaybackOptions {
     pub buffer: Arc<PlaybackBuffer>,
     pub prefill_seconds: f64,
     pub onvif_range: Option<String>,
+    pub window: Option<PlaybackWindow>,
+}
+
+#[derive(Clone)]
+pub struct PlaybackWindow {
+    pub cache: Arc<DiskCache>,
+    pub base: f64,
+    pub start: f64,
+    pub from: f64,
+    pub cutoff: f64,
+    pub store: bool,
+    pub received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct PlaybackTiming {
@@ -438,6 +458,8 @@ struct PlaybackTiming {
 const ENCODED_BYTES: usize = 32 * 1024 * 1024;
 const ENCODED_ITEMS: usize = 65_536;
 pub const STREAM_ENDED: &str = "A transmissão foi encerrada.";
+pub const WINDOW_END: &str = "Fim do trecho solicitado.";
+const CACHE_READ_ERROR: &str = "Não foi possível ler o trecho do cache.";
 
 struct Encoded<T> {
     data: T,
@@ -552,25 +574,116 @@ fn range_offset(range: &str, requested: jiff::civil::DateTime) -> Option<f64> {
     Some(requested.duration_until(actual).as_secs_f64())
 }
 
-pub async fn run(
+pub async fn play_cached(
+    cache: &DiskCache,
+    base: f64,
+    at: f64,
+    through: f64,
+    options: &PlaybackOptions,
+    frames: &SyncSender<Event>,
+    ctx: &Option<eframe::egui::Context>,
+) -> (Option<f64>, Option<f64>) {
+    let (span, next) = cache.lookup(at);
+    let Some(span) = span else {
+        return (None, next);
+    };
+    let end = span.end.min(through);
+    let h264 = span.h264;
+    let input = futures::stream::unfold(span.clone(), |mut span| async move {
+        let frame = match cache.read(&mut span) {
+            Ok(Some(frame)) if frame.elapsed < through => frame,
+            Ok(_) => return None,
+            Err(_) => return Some((Err(CACHE_READ_ERROR), span)),
+        };
+        let mut frame = frame;
+        frame.elapsed -= base;
+        Some((Ok(frame.encoded()), span))
+    });
+    let timing = PlaybackTiming {
+        rate: 1.0,
+        origin: 0.0,
+        buffer: options.buffer.clone(),
+        prefill_seconds: options.prefill_seconds,
+    };
+    let result = with_playback_reserve(Box::pin(input), Some(&timing), |input| {
+        decode_demuxed(
+            input,
+            h264,
+            frames,
+            ctx,
+            Some(&timing),
+            at - base - playback_cache::EPSILON,
+            true,
+        )
+    })
+    .await;
+    if result == Err(STREAM_ENDED) {
+        (Some(end), next)
+    } else {
+        cache.invalidate(&span);
+        (None, cache.lookup(at).1)
+    }
+}
+
+fn through_window<'a>(
+    input: Input<'a, DemuxedFrame>,
+    window: Option<&'a PlaybackWindow>,
+    timing: Option<&'a PlaybackTiming>,
+    h264: bool,
+) -> Input<'a, DemuxedFrame> {
+    let (Some(window), Some(timing)) = (window, timing) else {
+        return input;
+    };
+    let writer = (window.store && (timing.rate - 1.0).abs() < 0.001).then(|| window.cache.writer());
+    Box::pin(futures::stream::unfold(
+        (input, writer),
+        move |(mut input, mut writer)| async move {
+            let item = input.next().await?.and_then(|unit| {
+                let elapsed = timing.origin + unit.data.elapsed * timing.rate;
+                if elapsed >= window.cutoff {
+                    return Err(WINDOW_END);
+                }
+                if elapsed >= 0.0 && elapsed.is_finite() {
+                    window
+                        .received
+                        .fetch_max(elapsed.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(writer) = &mut writer {
+                    writer.store(&unit.data, window.base + elapsed, h264);
+                }
+                Ok(unit)
+            });
+            Some((item, (input, writer)))
+        },
+    ))
+}
+
+struct OpenedVideo {
+    session: Session<Playing>,
+    index: usize,
+    h264: bool,
+    hik: bool,
+    hik_playback: bool,
+    scale: Option<f64>,
+    origin: Option<f64>,
+}
+
+async fn open_video(
     url: url::Url,
     credentials: Credentials,
-    frames: SyncSender<Event>,
-    ctx: Option<eframe::egui::Context>,
-    playback: Option<PlaybackOptions>,
+    playback: Option<&PlaybackOptions>,
     onvif: bool,
-) -> Result<(), &'static str> {
-    let hik_key = credentials.password.clone();
+) -> Result<OpenedVideo, &'static str> {
     let path = url.path().to_ascii_lowercase();
     let hik_stream =
         path.starts_with("/streaming/channels/") || path.starts_with("/streaming/tracks/");
     let options = SessionOptions::default().creds(Some(credentials));
-    let options = if let Some(playback) = &playback {
+    let options = if let Some(playback) = playback {
         options.session_group(playback.sessions.clone())
     } else {
         options
     };
-    let playback_scale = playback.as_ref().map(|playback| playback.rate);
+    let playback_scale = playback.map(|playback| playback.rate);
     let mut session =
         tokio::time::timeout(Duration::from_secs(12), Session::describe(url, options))
             .await
@@ -595,11 +708,8 @@ pub async fn run(
         Duration::from_secs(12),
         session.setup(
             index,
-            SetupOptions::default().onvif_replay(
-                playback
-                    .as_ref()
-                    .is_some_and(|options| options.onvif_range.is_some()),
-            ),
+            SetupOptions::default()
+                .onvif_replay(playback.is_some_and(|options| options.onvif_range.is_some())),
         ),
     )
     .await
@@ -612,7 +722,7 @@ pub async fn run(
     } else {
         PlayOptions::default()
     };
-    let (session, playback_timing) = tokio::time::timeout(Duration::from_secs(12), async {
+    let (session, scale, origin) = tokio::time::timeout(Duration::from_secs(12), async {
         if let Some(playback) = playback {
             let scale = playback.rate;
             let scale_request = (scale != 1.0).then_some(scale);
@@ -632,50 +742,16 @@ pub async fn run(
                     range.is_some()
                 );
             }
-            if playback.onvif_range.is_some() && range.is_none() {
-                if frames
-                    .try_send(Event::Status(
-                        "A câmera não confirmou o horário da gravação; confira as imagens.",
-                    ))
-                    .is_ok()
-                {
-                    if let Some(ctx) = &ctx {
-                        ctx.request_repaint();
-                    }
-                }
-            }
-            let notice = match (scale != 1.0, reported_scale) {
-                (true, None) => Some("O DVR não confirmou a velocidade solicitada."),
-                (true, Some(actual)) if (actual - scale).abs() > 0.001 => {
-                    Some("O DVR informou uma velocidade diferente da solicitada.")
-                }
-                _ => None,
-            };
-            if let Some(notice) = notice {
-                if frames.try_send(Event::Status(notice)).is_ok() {
-                    if let Some(ctx) = &ctx {
-                        ctx.request_repaint();
-                    }
-                }
-            }
-            Ok((
-                session,
-                Some(PlaybackTiming {
-                    rate: reported_scale.filter(|value| *value > 0.0).unwrap_or(1.0),
-                    origin: playback
-                        .requested_utc
-                        .zip(range)
-                        .and_then(|(requested, range)| range_offset(&range, requested))
-                        .unwrap_or(0.0),
-                    buffer: playback.buffer,
-                    prefill_seconds: playback.prefill_seconds,
-                }),
-            ))
+            let origin = playback
+                .requested_utc
+                .zip(range)
+                .and_then(|(requested, range)| range_offset(&range, requested));
+            Ok((session, reported_scale, origin))
         } else {
             session
                 .play(play_options)
                 .await
-                .map(|session| (session, None))
+                .map(|session| (session, None, None))
         }
     })
     .await
@@ -694,50 +770,220 @@ pub async fn run(
             },
         )
     })?;
-    if hik_stream && codec == "h265" {
+    Ok(OpenedVideo {
+        session,
+        index,
+        h264: codec == "h264",
+        hik: hik_stream && codec == "h265",
+        hik_playback: is_hik_playback(&path),
+        scale,
+        origin,
+    })
+}
+
+pub async fn run(
+    url: url::Url,
+    credentials: Credentials,
+    frames: SyncSender<Event>,
+    ctx: Option<eframe::egui::Context>,
+    playback: Option<PlaybackOptions>,
+    onvif: bool,
+) -> Result<(), &'static str> {
+    let hik_key = credentials.password.clone();
+    let opened = open_video(url, credentials, playback.as_ref(), onvif).await?;
+    let mut window = None;
+    let timing = playback.map(|playback| {
+        let can_index = playback.onvif_range.is_none() || opened.origin.is_some();
+        let notice = if !can_index {
+            Some("A câmera não confirmou o horário da gravação; confira as imagens.")
+        } else {
+            match (playback.rate != 1.0, opened.scale) {
+                (true, None) => Some("O DVR não confirmou a velocidade solicitada."),
+                (true, Some(actual)) if (actual - playback.rate).abs() > 0.001 => {
+                    Some("O DVR informou uma velocidade diferente da solicitada.")
+                }
+                _ => None,
+            }
+        };
+        if let Some(notice) = notice {
+            if frames.try_send(Event::Status(notice)).is_ok() {
+                if let Some(ctx) = &ctx {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        window = playback.window.map(|mut window| {
+            window.store &= can_index;
+            window
+        });
+        PlaybackTiming {
+            rate: opened.scale.filter(|value| *value > 0.0).unwrap_or(1.0),
+            origin: window.as_ref().map_or(0.0, |window| window.start)
+                + opened.origin.unwrap_or(0.0),
+            buffer: playback.buffer,
+            prefill_seconds: playback.prefill_seconds,
+        }
+    });
+    if opened.hik && window.is_none() {
         return run_hik_h265(
-            session,
-            index,
+            opened.session,
+            opened.index,
             &hik_key,
             frames,
             ctx,
-            is_hik_playback(&path),
-            playback_timing,
+            opened.hik_playback,
+            timing,
         )
         .await;
     }
-    let stream = session
-        .demuxed()
-        .map_err(|_| "Formato de vídeo RTSP incompatível.")?;
-    let read_codec = codec.as_str();
-    let input = futures::stream::unfold(
-        (stream, Vec::new()),
-        move |(mut stream, mut extra)| async move {
-            let unit = read_demuxed(&mut stream, index, read_codec, &mut extra).await;
-            Some((unit, (stream, extra)))
-        },
+    let h264 = opened.h264;
+    let input = through_window(
+        opened.input(&hik_key)?,
+        window.as_ref(),
+        timing.as_ref(),
+        h264,
     );
-    with_playback_reserve(Box::pin(input), playback_timing.as_ref(), |input| {
+    with_playback_reserve(input, timing.as_ref(), |input| {
         decode_demuxed(
             input,
-            codec == "h264",
+            h264,
             &frames,
             &ctx,
-            playback_timing.as_ref(),
+            timing.as_ref(),
+            window
+                .as_ref()
+                .map_or(f64::NEG_INFINITY, |window| window.from),
+            false,
         )
     })
     .await
 }
 
-enum DecoderConfig {
+impl OpenedVideo {
+    fn input(self, key: &str) -> Result<Input<'static, DemuxedFrame>, &'static str> {
+        let Self {
+            session,
+            index,
+            h264,
+            hik,
+            ..
+        } = self;
+        if hik {
+            let config = match session.streams()[index].parameters() {
+                Some(retina::codec::ParametersRef::Video(params)) => match params.codec_params() {
+                    retina::codec::VideoParametersCodec::H265 { vps, sps, pps } => Some(Arc::new(
+                        DecoderConfig::H265([vps, sps, pps].map(|nal| nal.to_vec())),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let source = HikFrames::new(key, config);
+            return Ok(Box::pin(futures::stream::unfold(
+                (session, source),
+                move |(mut session, mut source)| async move {
+                    let unit = source.read(&mut session, index).await;
+                    Some((unit, (session, source)))
+                },
+            )));
+        }
+        let stream = session
+            .demuxed()
+            .map_err(|_| "Formato de vídeo RTSP incompatível.")?;
+        let codec = if h264 { "h264" } else { "h265" };
+        Ok(Box::pin(futures::stream::unfold(
+            (stream, Vec::new()),
+            move |(mut stream, mut extra)| async move {
+                let unit = read_demuxed(&mut stream, index, codec, &mut extra).await;
+                Some((unit, (stream, extra)))
+            },
+        )))
+    }
+}
+
+/// Receive a recording window into a private export cache without decoding frames.
+pub async fn cache_recording(
+    url: url::Url,
+    credentials: Credentials,
+    options: &PlaybackOptions,
+    start: f64,
+    end: f64,
+    cache: &DiskCache,
+) -> Result<(), &'static str> {
+    let key = credentials.password.clone();
+    let onvif = options.onvif_range.is_some();
+    let opened = open_video(url, credentials, Some(options), onvif).await?;
+    if onvif && opened.origin.is_none() {
+        return Err("A câmera não confirmou o horário da gravação ONVIF.");
+    }
+    if opened
+        .scale
+        .is_some_and(|scale| (scale - 1.0).abs() > 0.001)
+    {
+        return Err("O equipamento não forneceu a gravação em velocidade normal.");
+    }
+    let origin = start + opened.origin.unwrap_or_default();
+    let h264 = opened.h264;
+    let mut stream = opened.input(&key)?;
+    let mut writer = cache.writer();
+    let mut last = None::<f64>;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let item = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| "Tempo esgotado sem receber vídeo para exportar.")?
+            .ok_or(STREAM_ENDED)?;
+        match item {
+            Ok(unit) => {
+                let absolute = origin + unit.data.elapsed;
+                if absolute >= end {
+                    break;
+                }
+                writer
+                    .try_store(&unit.data, absolute, h264)
+                    .map_err(|_| "Não foi possível gravar o cache temporário da exportação.")?;
+                if unit.data.intact && last.is_none_or(|last| absolute > last) {
+                    last = Some(absolute);
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                }
+            }
+            Err(STREAM_ENDED) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(last) = last {
+        cache.confirm_end(last, end);
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum DecoderConfig {
     H264(Vec<u8>),
     H265([Vec<u8>; 3]),
 }
 
-struct DemuxedFrame {
-    timestamp: retina::Timestamp,
-    frame: Vec<u8>,
-    config: Option<DecoderConfig>,
+pub(crate) struct DemuxedFrame {
+    pub elapsed: f64,
+    pub frame: Vec<u8>,
+    pub config: Option<Arc<DecoderConfig>>,
+    pub keyframe: bool,
+    pub intact: bool,
+}
+
+impl DemuxedFrame {
+    fn encoded(self) -> Encoded<Self> {
+        let config_bytes = match self.config.as_deref() {
+            Some(DecoderConfig::H264(extra)) => extra.capacity(),
+            Some(DecoderConfig::H265(params)) => params.iter().map(Vec::capacity).sum(),
+            None => 0,
+        };
+        Encoded {
+            bytes: self.frame.capacity().saturating_add(config_bytes),
+            elapsed: Some(self.elapsed),
+            data: self,
+        }
+    }
 }
 
 async fn read_demuxed(
@@ -778,22 +1024,14 @@ async fn read_demuxed(
             }
             _ => None,
         };
-        let timestamp = frame.timestamp();
-        let frame = frame.into_data();
-        let config_bytes = match &config {
-            Some(DecoderConfig::H264(extra)) => extra.capacity(),
-            Some(DecoderConfig::H265(params)) => params.iter().map(Vec::capacity).sum(),
-            None => 0,
-        };
-        return Ok(Encoded {
-            bytes: frame.capacity().saturating_add(config_bytes),
-            elapsed: Some(timestamp.elapsed_secs()),
-            data: DemuxedFrame {
-                timestamp,
-                frame,
-                config,
-            },
-        });
+        return Ok(DemuxedFrame {
+            elapsed: frame.timestamp().elapsed_secs(),
+            keyframe: frame.is_random_access_point(),
+            intact: frame.loss() == 0,
+            frame: frame.into_data(),
+            config: config.map(Arc::new),
+        }
+        .encoded());
     }
 }
 
@@ -803,19 +1041,48 @@ async fn decode_demuxed(
     frames: &SyncSender<Event>,
     ctx: &Option<eframe::egui::Context>,
     playback_timing: Option<&PlaybackTiming>,
+    from: f64,
+    require_frame: bool,
 ) -> Result<(), &'static str> {
     let mut decoder = rust_h264::decoder::Decoder::new();
     let mut decoder_h265 = rust_h265::Decoder::new().with_display_order();
     let mut last_decoded = Instant::now();
+    let mut decoded_frame = false;
+    let mut last_elapsed = None;
     loop {
         let DemuxedFrame {
-            timestamp,
+            elapsed,
             frame,
             config,
-        } = next_encoded(&mut input, last_decoded, 30).await?;
-        match config {
+            ..
+        } = match next_encoded(&mut input, last_decoded, 30).await {
+            Err(STREAM_ENDED) if playback_timing.is_some() => {
+                if let Some(elapsed) = last_elapsed {
+                    loop {
+                        let image = if h264 {
+                            decoder.flush().and_then(|frame| convert(&frame))
+                        } else {
+                            decoder_h265.flush().and_then(|frame| convert_h265(&frame))
+                        };
+                        let Some(image) = image else { break };
+                        decoded_frame = true;
+                        if !send_frame(frames, ctx, image, elapsed, playback_timing, from).await {
+                            return Ok(());
+                        }
+                    }
+                }
+                return Err(if require_frame && !decoded_frame {
+                    CACHE_READ_ERROR
+                } else {
+                    STREAM_ENDED
+                });
+            }
+            result => result?,
+        };
+        last_elapsed = Some(last_elapsed.map_or(elapsed, |last: f64| last.max(elapsed)));
+        match config.as_deref() {
             Some(DecoderConfig::H264(extra)) => {
-                if let Ok(config) = rust_h264::nal::parse_avcc_config(&extra) {
+                if let Ok(config) = rust_h264::nal::parse_avcc_config(extra) {
                     for nal in config.sps_nals.iter().chain(config.pps_nals.iter()) {
                         let _ = decoder.decode_nal(nal);
                     }
@@ -823,7 +1090,7 @@ async fn decode_demuxed(
             }
             Some(DecoderConfig::H265(params)) => {
                 decoder_h265 = rust_h265::Decoder::new().with_display_order();
-                for data in &params {
+                for data in params {
                     let nal = rust_h265::parse_nal(data).ok_or("Parâmetros H.265 inválidos.")?;
                     h265_decode_nal(&mut decoder_h265, &nal)?;
                 }
@@ -834,7 +1101,8 @@ async fn decode_demuxed(
             for nal in rust_h264::nal::parse_avcc(&frame, 4) {
                 if let Ok(Some(decoded)) = decoder.decode_nal(&nal) {
                     if let Some(image) = convert(&decoded) {
-                        if !send_frame(frames, ctx, image, timestamp, playback_timing).await {
+                        decoded_frame = true;
+                        if !send_frame(frames, ctx, image, elapsed, playback_timing, from).await {
                             return Ok(());
                         }
                         last_decoded = Instant::now();
@@ -847,7 +1115,8 @@ async fn decode_demuxed(
                 while let Some(decoded) = decoder_h265.next_output() {
                     let image =
                         convert_h265(&decoded).ok_or("Formato de imagem H.265 não suportado.")?;
-                    if !send_frame(frames, ctx, image, timestamp, playback_timing).await {
+                    decoded_frame = true;
+                    if !send_frame(frames, ctx, image, elapsed, playback_timing, from).await {
                         return Ok(());
                     }
                     last_decoded = Instant::now();
@@ -893,6 +1162,153 @@ async fn run_hik_h265(
 enum HikInput {
     Packet(retina::rtp::ReceivedPacket),
     LostPacket,
+}
+
+struct HikFrames {
+    rtp: hik::H265Rtp,
+    frame: Vec<u8>,
+    pts: Option<f64>,
+    intact: bool,
+    keyframe: bool,
+    params: [Vec<u8>; 3],
+    config_changed: bool,
+    errors: u32,
+    pending: Option<retina::rtp::ReceivedPacket>,
+    terminal: Option<&'static str>,
+}
+
+impl HikFrames {
+    fn new(key: &str, config: Option<Arc<DecoderConfig>>) -> Self {
+        let params = match config.as_deref() {
+            Some(DecoderConfig::H265(params)) => params.clone(),
+            _ => Default::default(),
+        };
+        Self {
+            rtp: hik::H265Rtp::new(key),
+            frame: Vec::new(),
+            pts: None,
+            intact: true,
+            keyframe: false,
+            params,
+            config_changed: true,
+            errors: 0,
+            pending: None,
+            terminal: None,
+        }
+    }
+
+    fn finish_frame(&mut self) -> Option<Encoded<DemuxedFrame>> {
+        let elapsed = self.pts.take()?;
+        let keyframe = std::mem::take(&mut self.keyframe);
+        if self.frame.is_empty() {
+            return None;
+        }
+        let config = if self.config_changed && self.params.iter().all(|nal| !nal.is_empty()) {
+            self.config_changed = false;
+            Some(Arc::new(DecoderConfig::H265(self.params.clone())))
+        } else {
+            None
+        };
+        Some(
+            DemuxedFrame {
+                elapsed,
+                frame: std::mem::take(&mut self.frame),
+                config,
+                keyframe,
+                intact: std::mem::replace(&mut self.intact, true),
+            }
+            .encoded(),
+        )
+    }
+
+    async fn read(
+        &mut self,
+        session: &mut Session<Playing>,
+        index: usize,
+    ) -> Result<Encoded<DemuxedFrame>, &'static str> {
+        loop {
+            if let Some(error) = self.terminal {
+                return Err(error);
+            }
+            let item = match self.pending.take() {
+                Some(packet) => HikInput::Packet(packet),
+                None => match read_hik(session, index, true).await {
+                    Ok(unit) => unit.data,
+                    Err(error) => {
+                        self.terminal = Some(error);
+                        if error == STREAM_ENDED && !self.rtp.discard_fragment() {
+                            if let Some(frame) = self.finish_frame() {
+                                return Ok(frame);
+                            }
+                        }
+                        return Err(error);
+                    }
+                },
+            };
+            let packet = match item {
+                HikInput::Packet(packet) => packet,
+                HikInput::LostPacket => {
+                    self.rtp.discard_fragment();
+                    self.frame.clear();
+                    self.pts = None;
+                    self.intact = false;
+                    self.keyframe = false;
+                    self.errors += 1;
+                    if self.errors > 128 {
+                        return Err(receive_error("h265", "Out-of-order packet or large loss"));
+                    }
+                    continue;
+                }
+            };
+            self.errors = 0;
+            let elapsed = packet.timestamp().elapsed_secs();
+            if self.pts.is_some_and(|pts| pts != elapsed) {
+                // Some recorders omit the RTP marker. The next timestamp still starts a new frame.
+                self.intact &= !self.rtp.discard_fragment() && packet.loss() == 0;
+                if let Some(frame) = self.finish_frame() {
+                    self.pending = Some(packet);
+                    return Ok(frame);
+                }
+            }
+            if packet.loss() != 0 {
+                self.intact = false;
+                self.frame.clear();
+                self.keyframe = false;
+            }
+            self.pts = Some(elapsed);
+            for nal in self.rtp.push(
+                packet.raw(),
+                packet.payload(),
+                packet.sequence_number(),
+                packet.loss(),
+            )? {
+                let Some(&header) = nal.first() else {
+                    continue;
+                };
+                let kind = (header >> 1) & 63;
+                self.keyframe |= (16..=21).contains(&kind);
+                if (32..=34).contains(&kind) {
+                    let current = &mut self.params[usize::from(kind - 32)];
+                    if *current != nal {
+                        current.clone_from(&nal);
+                        self.config_changed = true;
+                    }
+                }
+                if self.frame.len() + nal.len() + 4 > ENCODED_BYTES {
+                    return Err("O quadro comprimido excede o limite do buffer.");
+                }
+                self.frame
+                    .extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                self.frame.extend_from_slice(&nal);
+            }
+            if packet.mark() {
+                self.intact &= !self.rtp.discard_fragment();
+                if let Some(frame) = self.finish_frame() {
+                    return Ok(frame);
+                }
+            }
+        }
+    }
 }
 
 async fn read_hik(
@@ -960,7 +1376,16 @@ async fn decode_hik(
                 while let Some(decoded) = decoder.next_output() {
                     let image =
                         convert_h265(&decoded).ok_or("Formato de imagem H.265 não suportado.")?;
-                    if !send_frame(frames, ctx, image, packet.timestamp(), playback_timing).await {
+                    if !send_frame(
+                        frames,
+                        ctx,
+                        image,
+                        packet.timestamp().elapsed_secs(),
+                        playback_timing,
+                        f64::NEG_INFINITY,
+                    )
+                    .await
+                    {
                         return Ok(());
                     }
                     last_decoded = Instant::now();

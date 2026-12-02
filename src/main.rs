@@ -4,8 +4,11 @@ mod discovery;
 mod export;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod maintenance;
+mod mp4;
 mod onvif;
 mod playback;
+#[cfg(test)]
+mod playback_cache_integration;
 mod video;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -157,20 +160,32 @@ fn save_config_at(
     path: &std::path::Path,
     equipment: &[Equipment],
     playback_cache_seconds: u16,
+    playback_disk_cache_mb: u32,
+    export_max_minutes: u16,
     passwords: &config::Passwords,
 ) -> Result<(), String> {
     config::save(
         path,
-        &config_snapshot(equipment, playback_cache_seconds, passwords),
+        &config_snapshot(
+            equipment,
+            playback_cache_seconds,
+            playback_disk_cache_mb,
+            export_max_minutes,
+            passwords,
+        ),
     )
 }
 
 fn config_snapshot<'a>(
     equipment: &'a [Equipment],
     playback_cache_seconds: u16,
+    playback_disk_cache_mb: u32,
+    export_max_minutes: u16,
     passwords: &config::Passwords,
 ) -> config::Config<&'a [Equipment]> {
     let mut settings = config::Config::new(equipment, playback_cache_seconds);
+    settings.playback_disk_cache_mb = playback_disk_cache_mb;
+    settings.export_max_minutes = export_max_minutes;
     settings.passwords = Some(passwords.clone());
     settings
 }
@@ -454,6 +469,7 @@ struct VideoSlot {
     playback: Option<playback::Progress>,
     playback_finished: Option<tokio::sync::oneshot::Receiver<()>>,
     playback_buffer: Option<std::sync::Arc<video::PlaybackBuffer>>,
+    playback_head: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     displayed_position: Option<f64>,
     displayed_at: Option<std::time::Instant>,
     playback_error: Option<&'static str>,
@@ -469,6 +485,13 @@ struct PlaybackRequest {
     progress: playback::Progress,
     requested_utc: Option<jiff::civil::DateTime>,
     prefill_seconds: f64,
+}
+
+struct PlaybackSource {
+    request: PlaybackRequest,
+    brand: Brand,
+    channel: u32,
+    cache: std::sync::Arc<video::DiskCache>,
 }
 
 fn retry_delay(attempt: u32) -> u64 {
@@ -510,6 +533,7 @@ impl VideoSlot {
         self.playback = None;
         self.playback_finished = None;
         self.playback_buffer = None;
+        self.playback_head = None;
         self.displayed_position = None;
         self.displayed_at = None;
         self.playback_error = None;
@@ -521,36 +545,27 @@ impl VideoSlot {
         credentials: retina::client::Credentials,
         camera: (String, u32),
         ctx: &egui::Context,
-        playback: Option<PlaybackRequest>,
+        playback: Option<PlaybackSource>,
     ) {
         let previous = self.playback_finished.take();
         self.stop();
-        let reconnect = playback.is_none();
         let (sender, receiver) = mpsc::sync_channel(1);
         let (error_sender, error_receiver) = mpsc::channel();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let ctx = ctx.clone();
-        let playback_options = playback.map(|request| video::PlaybackOptions {
-            rate: request.progress.speed.rate(),
+        let progress = playback.as_ref().map(|source| source.request.progress);
+        let playback_options = playback.as_ref().map(|source| video::PlaybackOptions {
+            rate: source.request.progress.speed.rate(),
             sessions: Default::default(),
-            requested_utc: request.requested_utc,
+            requested_utc: None,
             buffer: Default::default(),
-            prefill_seconds: request.prefill_seconds,
-            onvif_range: if url.scheme() == "http" {
-                request.requested_utc.map(|start| {
-                    let remaining = request.progress.interval.seconds() - request.progress.offset();
-                    let end = start + jiff::SignedDuration::from_secs(remaining);
-                    format!(
-                        "clock={}-{}",
-                        start.strftime("%Y%m%dT%H%M%SZ"),
-                        end.strftime("%Y%m%dT%H%M%SZ")
-                    )
-                })
-            } else {
-                None
-            },
+            prefill_seconds: source.request.prefill_seconds,
+            onvif_range: None,
+            window: None,
         });
+        let playhead = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.playback_head = progress.map(|_| playhead.clone());
         self.playback_buffer = playback_options
             .as_ref()
             .map(|options| options.buffer.clone());
@@ -570,6 +585,22 @@ impl VideoSlot {
                     // Let the old playback session tear down before opening another on the DVR.
                     let _ = previous.await;
                 }
+                if let (Some(source), Some(options)) = (playback, playback_options) {
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => Ok(()),
+                        result = source.run(&url, &credentials, &sender, &error_sender, &ctx, &playhead, &options) => result,
+                    };
+                    if let Err(error) = result {
+                        let _ = error_sender.send(VideoMessage::Failed(error));
+                        ctx.request_repaint();
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        options.sessions.await_teardown(),
+                    ).await;
+                    return;
+                }
                 let mut attempt = 0;
                 loop {
                     let started = std::time::Instant::now();
@@ -578,22 +609,18 @@ impl VideoSlot {
                         _ = &mut cancel_rx => break,
                         result = async {
                             let stream = if url.scheme() == "http" {
-                                if playback_options.is_some() {
-                                    onvif::replay_url(&url, &credentials).await?
-                                } else {
-                                    onvif::stream_url(&url, &credentials).await?
-                                }
+                                onvif::stream_url(&url, &credentials).await?
                             } else {
                                 url.clone()
                             };
-                            video::run(stream, credentials.clone(), sender.clone(), Some(ctx.clone()), playback_options.clone(), url.scheme() == "http").await
+                            video::run(stream, credentials.clone(), sender.clone(), Some(ctx.clone()), None, url.scheme() == "http").await
                         } => result,
                     };
                     let error = match result {
                         Ok(()) => break,
                         Err(error) => error,
                     };
-                    if !reconnect || !video::retryable(error) {
+                    if !video::retryable(error) {
                         let _ = error_sender.send(VideoMessage::Failed(error));
                         ctx.request_repaint();
                         break;
@@ -612,12 +639,6 @@ impl VideoSlot {
                         _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
                     };
                 }
-                if let Some(options) = playback_options {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        options.sessions.await_teardown(),
-                    ).await;
-                }
             });
             let _ = finished_tx.send(());
         });
@@ -625,10 +646,145 @@ impl VideoSlot {
         self.errors = Some(error_receiver);
         self.cancel = Some(cancel_tx);
         self.camera = Some(camera);
-        self.playback = playback.map(|request| request.progress);
-        if playback.is_some() {
+        self.playback = progress;
+        if progress.is_some() {
             self.playback_finished = Some(finished_rx);
         }
+    }
+}
+
+impl PlaybackSource {
+    async fn run(
+        &self,
+        url: &Url,
+        credentials: &retina::client::Credentials,
+        frames: &mpsc::SyncSender<video::Event>,
+        errors: &mpsc::Sender<VideoMessage>,
+        ctx: &egui::Context,
+        playhead: &std::sync::atomic::AtomicU64,
+        options: &video::PlaybackOptions,
+    ) -> Result<(), &'static str> {
+        use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+
+        let progress = self.request.progress;
+        let offset = progress.offset();
+        let remaining = (progress.interval.seconds() - offset) as f64;
+        let base = jiff::tz::Offset::UTC
+            .to_timestamp(progress.interval.at(offset))
+            .map_err(|_| "Horário da reprodução fora do intervalo válido.")?
+            .as_second() as f64;
+        let mut cursor = 0.0;
+        let mut attempts = 0;
+        let ctx = Some(ctx.clone());
+        while cursor < remaining {
+            let (cached_end, next) = video::play_cached(
+                &self.cache,
+                base,
+                base + cursor,
+                base + remaining,
+                options,
+                frames,
+                &ctx,
+            )
+            .await;
+            if let Some(end) = cached_end {
+                if end - base - cursor >= 30.0 {
+                    attempts = 0;
+                }
+                cursor = end - base;
+                continue;
+            }
+            let cutoff = next.map_or(remaining, |next| remaining.min(next - base));
+            let followed_by_cache = cutoff < remaining;
+            let start = cursor.floor() as i64;
+            let end = cutoff.ceil() as i64;
+            let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(cursor.to_bits()));
+            let mut options = options.clone();
+            options.window = Some(video::PlaybackWindow {
+                cache: self.cache.clone(),
+                base,
+                start: start as f64,
+                from: cursor,
+                cutoff,
+                store: progress.speed == playback::Speed::Normal,
+                received: received.clone(),
+            });
+            let onvif = self.brand == Brand::Onvif;
+            if let Some(utc) = self.request.requested_utc {
+                let utc_start = utc + jiff::SignedDuration::from_secs(start);
+                options.requested_utc = Some(utc_start);
+                if onvif {
+                    let utc_end = utc + jiff::SignedDuration::from_secs(end);
+                    options.onvif_range = Some(format!(
+                        "clock={}-{}",
+                        utc_start.strftime("%Y%m%dT%H%M%SZ"),
+                        utc_end.strftime("%Y%m%dT%H%M%SZ")
+                    ));
+                }
+            }
+            let result = async {
+                let stream = if onvif {
+                    onvif::replay_url(url, credentials).await?
+                } else {
+                    playback::url_for_times(
+                        url.clone(),
+                        self.brand,
+                        self.channel,
+                        progress.interval.at(offset + start),
+                        progress.interval.at(offset + end),
+                    )?
+                };
+                video::run(
+                    stream,
+                    credentials.clone(),
+                    frames.clone(),
+                    ctx.clone(),
+                    Some(options.clone()),
+                    onvif,
+                )
+                .await
+            }
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), options.sessions.await_teardown())
+                .await;
+            let last = f64::from_bits(received.load(Relaxed));
+            if result == Err(video::WINDOW_END)
+                || (result == Err(video::STREAM_ENDED) && last > cursor && cutoff - last <= 0.5)
+            {
+                if progress.speed == playback::Speed::Normal && last > cursor {
+                    self.cache.confirm_end(base + last, base + cutoff);
+                }
+                cursor = cutoff;
+                attempts = 0;
+                continue;
+            }
+            let error = match result {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if last - cursor >= 30.0 {
+                attempts = 0;
+            }
+            if !video::retryable(error) || attempts == 3 {
+                if followed_by_cache {
+                    cursor = cutoff;
+                    attempts = 0;
+                    continue;
+                }
+                return Err(error);
+            }
+            let delay = retry_delay(attempts);
+            attempts += 1;
+            let _ = errors.send(VideoMessage::Reconnecting(error, delay));
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let head = f64::from_bits(playhead.load(Relaxed));
+            let resume = if last > cursor { last + 0.001 } else { cursor };
+            cursor = resume.max(head).min(cutoff);
+        }
+        Ok(())
     }
 }
 
@@ -783,10 +939,14 @@ struct Viewer {
     playback_end: String,
     playback_speed: playback::Speed,
     playback_cache_seconds: u16,
-    cache_draft: Option<u16>,
+    playback_disk_cache_mb: u32,
+    export_max_minutes: u16,
+    playback_disk_caches: HashMap<(String, u32), std::sync::Arc<video::DiskCache>>,
+    cache_draft: Option<(u16, u32, u16)>,
     pending_config_import: Option<LocalConfig>,
     pending_equipment_removal: Option<String>,
-    export_result: Option<Receiver<(bool, &'static str)>>,
+    export_result: Option<Receiver<(bool, String)>>,
+    export_progress: Option<String>,
     export_notice: Option<String>,
     equipment: Vec<Equipment>,
     passwords: config::Passwords,
@@ -856,10 +1016,14 @@ impl Viewer {
             playback_end: String::new(),
             playback_speed: playback::Speed::default(),
             playback_cache_seconds: config.playback_cache_seconds,
+            playback_disk_cache_mb: config.playback_disk_cache_mb,
+            export_max_minutes: config.export_max_minutes,
+            playback_disk_caches: HashMap::new(),
             cache_draft: None,
             pending_config_import: None,
             pending_equipment_removal: None,
             export_result: None,
+            export_progress: None,
             export_notice: None,
             equipment: config.equipment,
             passwords: config.passwords.unwrap_or_default(),
@@ -903,7 +1067,11 @@ impl Viewer {
         &self,
     ) -> impl FnOnce(&[Equipment], u16, &config::Passwords) -> Result<(), String> {
         let path = self.config_path();
-        move |equipment, cache, passwords| save_config_at(&path?, equipment, cache, passwords)
+        let limit = self.playback_disk_cache_mb;
+        let export_minutes = self.export_max_minutes;
+        move |equipment, cache, passwords| {
+            save_config_at(&path?, equipment, cache, limit, export_minutes, passwords)
+        }
     }
 
     fn equipment_password(&self, id: &str) -> Option<String> {
@@ -928,6 +1096,8 @@ impl Viewer {
             path,
             &settings.equipment,
             settings.playback_cache_seconds,
+            settings.playback_disk_cache_mb,
+            settings.export_max_minutes,
             &passwords,
         )?;
 
@@ -936,6 +1106,7 @@ impl Viewer {
             slot.stop();
         }
         self.playback_cameras.fill(None);
+        self.playback_disk_caches.clear();
         self.playback_group = None;
         self.playback_expanded_slot = None;
         self.expanded_slot = None;
@@ -946,8 +1117,14 @@ impl Viewer {
         self.equipment = settings.equipment;
         self.passwords = passwords;
         self.playback_cache_seconds = settings.playback_cache_seconds;
+        self.playback_disk_cache_mb = settings.playback_disk_cache_mb;
+        self.export_max_minutes = settings.export_max_minutes;
         self.load_failed = false;
-        self.cache_draft = Some(self.playback_cache_seconds);
+        self.cache_draft = Some((
+            self.playback_cache_seconds,
+            self.playback_disk_cache_mb,
+            self.export_max_minutes,
+        ));
         // Imported addresses are not contacted just by importing the configuration.
         self.discovery_started = true;
         self.discovery = self
@@ -1150,7 +1327,10 @@ impl Viewer {
                         self.apply_playback_speed(ctx);
                     }
                     ui.small("A velocidade vale para todos os quadros em reprodução.");
-                    if ui.button("Reproduzir em grupo").clicked() {
+                    if ui
+                        .add_enabled(self.export_result.is_none(), egui::Button::new("Reproduzir em grupo"))
+                        .clicked()
+                    {
                         if let Err(error) = self.connect_playback(ctx) {
                             self.status = error.into();
                         }
@@ -1166,7 +1346,10 @@ impl Viewer {
                             self.status = error;
                         }
                     }
-                    ui.small("Exporta só a câmera do quadro selecionado, em MKV sem áudio.");
+                    ui.small(format!(
+                        "Um MP4 sem áudio por câmera da grade, em sequência. Até {} min por câmera.",
+                        self.export_max_minutes,
+                    ));
                 },
             );
             ui.separator();
@@ -1224,6 +1407,7 @@ impl Viewer {
                                         slot.stop();
                                     }
                                     self.playback_group = None;
+                                    self.prune_playback_cache();
                                     self.status = "Reproduções encerradas.".into();
                                     ui.close_menu();
                                 }
@@ -1392,6 +1576,10 @@ impl Viewer {
                 });
                 self.equipment = updated;
                 self.passwords = passwords;
+                if let Some(index) = self.selected {
+                    let id = &self.equipment[index].id;
+                    self.playback_disk_caches.retain(|(item, _), _| item != id);
+                }
                 self.status = "Equipamento salvo.".into();
             }
             Err(error) => self.status = error,
@@ -1457,6 +1645,7 @@ impl Viewer {
         save(&updated, self.playback_cache_seconds, &self.passwords)?;
         self.equipment = updated;
         if !enabled {
+            self.playback_disk_caches.retain(|(item, _), _| item != &id);
             for slot in self.slots.iter_mut().chain(self.playback_slots.iter_mut()) {
                 if slot
                     .camera
@@ -1505,6 +1694,7 @@ impl Viewer {
         passwords.remove(id);
         passwords.remove(&format!("{id}:video"));
         save(&updated, self.playback_cache_seconds, &passwords)?;
+        self.playback_disk_caches.retain(|(item, _), _| item != id);
 
         for slot in self.slots.iter_mut().chain(self.playback_slots.iter_mut()) {
             if slot
@@ -1722,6 +1912,9 @@ impl Viewer {
     }
 
     fn connect_playback(&mut self, ctx: &egui::Context) -> Result<(), &'static str> {
+        if self.export_result.is_some() {
+            return Err("Aguarde a exportação terminar para iniciar outra reprodução.");
+        }
         let cameras = self.visible_playback_cameras();
         if cameras.iter().all(Option::is_none) {
             return Err("Escolha uma câmera em pelo menos um quadro.");
@@ -1749,6 +1942,7 @@ impl Viewer {
 
     fn assign_playback_camera(&mut self, camera: (usize, u32)) {
         self.playback_cameras[self.playback_slot] = Some(camera);
+        self.prune_playback_cache();
         if self.playback_expanded_slot.is_none() {
             self.playback_slot = next_slot(self.playback_slot, self.playback_grid_side);
         }
@@ -1821,7 +2015,14 @@ impl Viewer {
                         .passwords
                         .get(&equipment.id)
                         .ok_or("Senha não cadastrada.")?;
-                    start_recording(slot, equipment, channel, request, password, ctx)
+                    let cache = self
+                        .playback_disk_caches
+                        .entry((equipment.id.clone(), channel))
+                        .or_insert_with(|| {
+                            std::sync::Arc::new(video::DiskCache::new(self.playback_disk_cache_mb))
+                        })
+                        .clone();
+                    start_recording(slot, equipment, channel, request, cache, password, ctx)
                 });
             match result {
                 Ok(()) => opened += 1,
@@ -1843,6 +2044,7 @@ impl Viewer {
             std::time::Instant::now(),
         );
         self.playback_group = Some(group);
+        self.prune_playback_cache();
         self.status = if failures > 0 {
             format!(
                 "Reprodução em grupo: iniciando {opened} quadro(s); {failures} indisponível(is)."
@@ -1875,6 +2077,22 @@ impl Viewer {
                 self.playback_group = None;
             }
         }
+        self.prune_playback_cache();
+    }
+
+    fn prune_playback_cache(&mut self) {
+        let assigned = self.playback_cameras.iter().chain(
+            self.playback_group
+                .iter()
+                .flat_map(|group| group.cameras.iter()),
+        );
+        let equipment = &self.equipment;
+        self.playback_disk_caches.retain(|(id, channel), _| {
+            assigned.clone().flatten().any(|(index, assigned_channel)| {
+                assigned_channel == channel
+                    && equipment.get(*index).is_some_and(|item| &item.id == id)
+            })
+        });
     }
 
     fn playback_warning(&self, index: usize) -> Option<&'static str> {
@@ -1885,83 +2103,162 @@ impl Viewer {
         let position = group.clock.position(now);
         if position >= group.interval.seconds() as f64 {
             Some("Fim do intervalo")
-        } else if !group.clock.started() {
-            Some(slot.playback_error.unwrap_or("Preparando vídeo…"))
-        } else if !slot.has_recent_playback_frame(now, position, group.clock.speed()) {
-            Some(slot.playback_error.unwrap_or("Sem vídeo neste horário"))
-        } else {
+        } else if group.clock.started()
+            && slot.has_recent_playback_frame(now, position, group.clock.speed())
+        {
             None
+        } else if slot.reconnecting {
+            Some("Tentando retomar o vídeo…")
+        } else if let Some(error) = slot.playback_error {
+            Some(if video::retryable(error) {
+                "Não foi possível retomar o vídeo."
+            } else {
+                error
+            })
+        } else if !group.clock.started() {
+            Some("Preparando vídeo…")
+        } else {
+            Some("Aguardando vídeo neste ponto…")
         }
     }
 
     fn start_export(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let (index, channel) = self.playback_cameras[self.playback_slot]
-            .ok_or("Selecione um quadro com câmera para exportar.")?;
-        let equipment = self
-            .equipment
-            .get(index)
-            .ok_or("Equipamento indisponível.")?
-            .clone();
-        if equipment.disabled {
-            return Err("Equipamento desativado.".into());
-        }
-        if matches!(equipment.brand, Brand::Custom | Brand::Onvif) {
-            return Err("Exportação não disponível para este tipo de equipamento.".into());
-        }
-        let base = camera_url(
-            equipment.brand,
-            &equipment.host,
-            equipment.port,
-            "",
-            "",
-            channel,
-            false,
-        )?;
         let local = playback::Interval::new(&self.playback_start, &self.playback_end)?;
         let utc = local.local_to_utc(&jiff::tz::TimeZone::system())?;
-        let interval =
-            device_playback_interval(equipment.brand, equipment.utc_offset_minutes, local, utc)?;
-        let url = interval.url_at(base, equipment.brand, channel, 0)?;
-        let password = self
-            .equipment_password(&equipment.id)
-            .ok_or("Senha não cadastrada.")?;
+        let limit = i64::from(self.export_max_minutes) * 60;
+        if local.seconds() > limit || utc.seconds() > limit {
+            return Err(format!(
+                "O intervalo excede o limite de {} min por câmera. Ajuste os horários ou o limite em Configuração.",
+                self.export_max_minutes,
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut cameras = Vec::new();
+        for (index, channel) in self.visible_playback_cameras().into_iter().flatten() {
+            if !seen.insert((index, channel)) {
+                continue;
+            }
+            let equipment = self
+                .equipment
+                .get(index)
+                .ok_or("Equipamento indisponível.")?;
+            let label = format!("{} · câmera {channel}", equipment.name);
+            let job = (|| -> Result<export::Camera, &'static str> {
+                if equipment.disabled {
+                    return Err("Equipamento desativado.");
+                }
+                if equipment.brand == Brand::Custom {
+                    return Err("Este tipo de equipamento não oferece exportação.");
+                }
+                let base = camera_url(
+                    equipment.brand,
+                    &equipment.host,
+                    equipment.port,
+                    "",
+                    "",
+                    channel,
+                    true,
+                )?;
+                let url = if equipment.brand == Brand::Onvif {
+                    onvif_device_url(&base, equipment.http_port)?
+                } else {
+                    base
+                };
+                let interval = device_playback_interval(
+                    equipment.brand,
+                    equipment.utc_offset_minutes,
+                    local,
+                    utc,
+                )?;
+                let password = self
+                    .equipment_password(&equipment.id)
+                    .ok_or("Senha não cadastrada.")?;
+                Ok(export::Camera {
+                    filename: export::filename(&equipment.name, channel, local),
+                    brand: equipment.brand,
+                    channel,
+                    url,
+                    credentials: retina::client::Credentials {
+                        username: equipment.username.clone(),
+                        password,
+                    },
+                    interval,
+                    utc: utc.at(0),
+                })
+            })();
+            cameras.push((label, job));
+        }
+        if cameras.is_empty() {
+            return Err("Escolha pelo menos uma câmera na grade de reprodução.".into());
+        }
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Escolher pasta de destino dos vídeos")
+            .pick_folder()
+        else {
+            return Ok(());
+        };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.export_result = Some(rx);
-        self.status = "Escolha onde salvar a exportação…".into();
+        let prompt = "Preparando a exportação…";
+        self.status = prompt.into();
+        self.export_progress = Some(prompt.into());
+        self.export_notice = None;
+        // Do not compete with still-running recordings for the DVR playback sessions.
+        let pending: Vec<_> = self
+            .playback_slots
+            .iter_mut()
+            .filter_map(|slot| {
+                slot.stop_worker();
+                slot.playback_buffer = None;
+                slot.playback_finished.take()
+            })
+            .collect();
+        self.playback_group = None;
         thread::spawn(move || {
-            let result = match rfd::FileDialog::new()
-                .set_title("Exportar vídeo")
-                .add_filter("Vídeo Matroska", &["mkv"])
-                .set_file_name("exportacao.mkv")
-                .save_file()
-            {
-                None => "Exportação cancelada.",
-                Some(path) => {
-                    let _ = tx.send((
-                        false,
-                        "Exportando vídeo em segundo plano… mantenha o aplicativo aberto.",
-                    ));
-                    ctx.request_repaint();
-                    let credentials = retina::client::Credentials {
-                        username: equipment.username,
-                        password,
-                    };
-                    match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(runtime) => {
-                            match runtime.block_on(export::run(url, credentials, &path)) {
-                                Ok(message) | Err(message) => message,
-                            }
-                        }
-                        Err(_) => "Não foi possível iniciar a exportação.",
-                    }
-                }
+            let notify = |done, message| {
+                let _ = tx.send((done, message));
+                ctx.request_repaint();
             };
-            let _ = tx.send((true, result));
-            ctx.request_repaint();
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    for finished in pending {
+                        let _ = finished.await;
+                    }
+                    let total = cameras.len();
+                    let mut summary = vec![format!("Destino: {}", folder.display())];
+                    for (index, (label, camera)) in cameras.into_iter().enumerate() {
+                        let result = match camera {
+                            Ok(camera) => {
+                                camera
+                                    .export(&folder, |phase| {
+                                        notify(
+                                            false,
+                                            format!(
+                                                "Câmera {} de {total}: {label}\n{phase}\n{}",
+                                                index + 1,
+                                                camera.filename,
+                                            ),
+                                        );
+                                    })
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        summary.push(match result {
+                            Ok((name, false)) => format!("Salvo: {name}"),
+                            Ok((name, true)) => format!("Salvo com lacunas: {name}"),
+                            Err(error) => format!("{label}: {error}"),
+                        });
+                    }
+                    summary.join("\n")
+                }),
+                Err(_) => "Não foi possível iniciar a exportação.".into(),
+            };
+            notify(true, result);
         });
         Ok(())
     }
@@ -1981,10 +2278,10 @@ fn start_recording(
     equipment: &Equipment,
     channel: u32,
     request: PlaybackRequest,
+    cache: std::sync::Arc<video::DiskCache>,
     password: &str,
     ctx: &egui::Context,
 ) -> Result<(), &'static str> {
-    let progress = request.progress;
     if equipment.brand == Brand::Custom {
         return Err("Reprodução não disponível para este tipo de equipamento.");
     }
@@ -2000,9 +2297,7 @@ fn start_recording(
     let url = if equipment.brand == Brand::Onvif {
         onvif_device_url(&base, equipment.http_port)?
     } else {
-        progress
-            .interval
-            .url_at(base, equipment.brand, channel, progress.offset())?
+        base
     };
     slot.start(
         url,
@@ -2012,7 +2307,12 @@ fn start_recording(
         },
         (equipment.id.clone(), channel),
         ctx,
-        Some(request),
+        Some(PlaybackSource {
+            request,
+            brand: equipment.brand,
+            channel,
+            cache,
+        }),
     );
     Ok(())
 }
@@ -2145,7 +2445,9 @@ fn update_slots(slots: &mut [VideoSlot], ctx: &egui::Context, status: &mut Strin
             match message {
                 VideoMessage::Reconnecting(reason, delay) => {
                     slot.reconnecting = true;
-                    slot.texture = None;
+                    if slot.playback.is_none() {
+                        slot.texture = None;
+                    }
                     *status = format!(
                         "{label}, quadro {}: {reason} Nova tentativa em {delay} segundos.",
                         index + 1
@@ -2155,9 +2457,8 @@ fn update_slots(slots: &mut [VideoSlot], ctx: &egui::Context, status: &mut Strin
                     *status = format!("{label}, quadro {}: {reason}", index + 1);
                     if slot.playback.is_some() {
                         slot.stop_worker();
-                        if reason != video::STREAM_ENDED {
-                            slot.playback_error = Some(reason);
-                        }
+                        slot.reconnecting = false;
+                        slot.playback_error = Some(reason);
                     } else {
                         slot.stop();
                     }
@@ -2206,6 +2507,12 @@ fn update_group(
         let (Some(progress), Some(buffer)) = (slot.playback, &slot.playback_buffer) else {
             continue;
         };
+        if let Some(head) = &slot.playback_head {
+            head.store(
+                (position - progress.frame_position(0.0)).max(0.0).to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let due = playback::due_through(position, speed);
         let (frame, next) = buffer.take_due(due - progress.frame_position(0.0));
         if let Some(next) = next {
@@ -2233,22 +2540,22 @@ fn update_group(
 }
 
 fn poll_export(
-    receiver: &mut Option<Receiver<(bool, &'static str)>>,
-    status: &mut String,
+    receiver: &mut Option<Receiver<(bool, String)>>,
+    progress: &mut Option<String>,
 ) -> Option<String> {
     let rx = receiver.as_ref()?;
     loop {
         match rx.try_recv() {
-            Ok((false, message)) => *status = message.into(),
+            Ok((false, message)) => *progress = Some(message),
             Ok((true, message)) => {
-                *status = message.into();
+                *progress = None;
                 *receiver = None;
-                return Some(message.into());
+                return Some(message);
             }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 let message = "A exportação foi interrompida inesperadamente; o arquivo pode estar incompleto.";
-                *status = message.into();
+                *progress = None;
                 *receiver = None;
                 return Some(message.into());
             }
@@ -2280,7 +2587,8 @@ impl eframe::App for Viewer {
             &mut self.slots,
             &mut self.playback_slots,
         );
-        if let Some(message) = poll_export(&mut self.export_result, &mut self.status) {
+        if let Some(message) = poll_export(&mut self.export_result, &mut self.export_progress) {
+            self.status = "Exportação encerrada. Consulte o resultado por câmera.".into();
             self.export_notice = Some(message);
         }
         if self.export_result.is_some() {
@@ -2335,7 +2643,11 @@ impl eframe::App for Viewer {
                         ui.close_menu();
                     }
                     if ui.button("Configuração").clicked() {
-                        self.cache_draft = Some(self.playback_cache_seconds);
+                        self.cache_draft = Some((
+                            self.playback_cache_seconds,
+                            self.playback_disk_cache_mb,
+                            self.export_max_minutes,
+                        ));
                         ui.close_menu();
                     }
                     if ui.button("Sobre").clicked() {
@@ -2408,6 +2720,7 @@ impl eframe::App for Viewer {
                             slot.stop();
                         }
                         self.playback_group = None;
+                        self.prune_playback_cache();
                         if self.tab == Tab::Playback {
                             if self.live_tab_open {
                                 self.tab = Tab::Live;
@@ -2793,7 +3106,7 @@ impl eframe::App for Viewer {
                 });
             }
         });
-        if let Some(mut seconds) = self.cache_draft {
+        if let Some((mut seconds, mut disk_mb, mut export_minutes)) = self.cache_draft {
             let mut open = true;
             let mut save = false;
             let mut cancel = false;
@@ -2806,19 +3119,34 @@ impl eframe::App for Viewer {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Cache da reprodução por câmera");
+                        ui.label("Buffer de reprodução por câmera");
                         ui.add(egui::DragValue::new(&mut seconds)
                             .range(config::MIN_CACHE_SECONDS..=config::MAX_CACHE_SECONDS)
                             .suffix(" s"));
                     });
-                    ui.small("Um cache maior pode reduzir travadas, mas aumenta a espera inicial.");
-                    ui.small("A mudança vale ao iniciar, saltar na linha do tempo ou mudar a velocidade.");
+                    ui.small("Um buffer maior pode reduzir travadas, mas aumenta a espera inicial.");
+                    ui.horizontal(|ui| {
+                        ui.label("Limite de cache em disco por câmera");
+                        ui.add(egui::DragValue::new(&mut disk_mb)
+                            .range(config::MIN_DISK_CACHE_MB..=config::MAX_DISK_CACHE_MB)
+                            .suffix(" MB"));
+                    });
+                    ui.small("Reaproveita o vídeo recebido ao mover a barra. O cache é apagado ao remover a câmera ou sair.");
+                    ui.small("Ao atingir o limite, a reprodução continua e os trechos já salvos são mantidos.");
+                    ui.horizontal(|ui| {
+                        ui.label("Duração máxima da exportação por câmera");
+                        ui.add(egui::DragValue::new(&mut export_minutes)
+                            .range(config::MIN_EXPORT_MINUTES..=config::MAX_EXPORT_MINUTES)
+                            .suffix(" min"));
+                    });
                     if self.load_failed {
                         ui.label("O arquivo não foi carregado. Salvamento bloqueado para preservá-lo.");
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Restaurar padrão (7 s)").clicked() {
+                        if ui.button("Restaurar padrões").clicked() {
                             seconds = config::DEFAULT_CACHE_SECONDS;
+                            disk_mb = config::DEFAULT_DISK_CACHE_MB;
+                            export_minutes = config::DEFAULT_EXPORT_MINUTES;
                         }
                         save = ui.add_enabled(!self.load_failed, egui::Button::new("Salvar")).clicked();
                         cancel = ui.button("Cancelar").clicked();
@@ -2831,16 +3159,33 @@ impl eframe::App for Viewer {
                     });
                 });
             if save {
-                match self.config_writer()(&self.equipment, seconds, &self.passwords) {
+                let result = self.config_path().and_then(|path| {
+                    save_config_at(
+                        &path,
+                        &self.equipment,
+                        seconds,
+                        disk_mb,
+                        export_minutes,
+                        &self.passwords,
+                    )
+                });
+                match result {
                     Ok(()) => {
                         self.playback_cache_seconds = seconds;
-                        self.status = format!("Cache da reprodução salvo: {seconds} s por câmera.");
+                        self.playback_disk_cache_mb = disk_mb;
+                        self.export_max_minutes = export_minutes;
+                        for cache in self.playback_disk_caches.values() {
+                            cache.set_limit(disk_mb);
+                        }
+                        self.status = format!(
+                            "Configuração salva. Limite de exportação: {export_minutes} min por câmera."
+                        );
                         open = false;
                     }
                     Err(error) => self.status = error,
                 }
             }
-            self.cache_draft = (open && !cancel).then_some(seconds);
+            self.cache_draft = (open && !cancel).then_some((seconds, disk_mb, export_minutes));
             if export_config {
                 if let Some(file) = rfd::FileDialog::new()
                     .set_title("Exportar configurações salvas")
@@ -2851,6 +3196,8 @@ impl eframe::App for Viewer {
                     let snapshot = config_snapshot(
                         &self.equipment,
                         self.playback_cache_seconds,
+                        self.playback_disk_cache_mb,
+                        self.export_max_minutes,
                         &self.passwords,
                     );
                     self.status = match config::export(&file, &snapshot) {
@@ -2872,6 +3219,15 @@ impl eframe::App for Viewer {
         }
         self.backup_ui(ctx);
         self.equipment_removal_ui(ctx);
+        if let Some(progress) = &self.export_progress {
+            egui::Window::new("Exportando gravações")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(progress);
+                    ui.spinner();
+                });
+        }
         if let Some(message) = self.export_notice.clone() {
             let mut open = true;
             let mut dismiss = false;
@@ -2880,7 +3236,11 @@ impl eframe::App for Viewer {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(message);
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            ui.label(message);
+                        });
                     if ui.button("OK").clicked() {
                         dismiss = true;
                     }
@@ -3802,23 +4162,23 @@ mod tests {
     fn export_completion_is_processed_even_when_progress_is_queued() {
         let (tx, rx) = mpsc::channel();
         let mut receiver = Some(rx);
-        let mut status = String::new();
-        tx.send((false, "Em andamento")).unwrap();
-        tx.send((true, "Exportação finalizada")).unwrap();
+        let mut status = None;
+        tx.send((false, "Em andamento".into())).unwrap();
+        tx.send((true, "Exportação finalizada".into())).unwrap();
         assert_eq!(
             poll_export(&mut receiver, &mut status).as_deref(),
             Some("Exportação finalizada")
         );
         assert!(receiver.is_none());
-        assert_eq!(status, "Exportação finalizada");
+        assert!(status.is_none());
     }
 
     #[test]
     fn export_interruption_releases_button_and_reports_problem() {
         let (tx, rx) = mpsc::channel();
         let mut receiver = Some(rx);
-        let mut status = String::new();
-        tx.send((false, "Em andamento")).unwrap();
+        let mut status = None;
+        tx.send((false, "Em andamento".into())).unwrap();
         drop(tx);
         let notice = poll_export(&mut receiver, &mut status).unwrap();
         assert!(notice.contains("interrompida"));
@@ -3829,11 +4189,26 @@ mod tests {
     fn active_export_keeps_button_disabled() {
         let (tx, rx) = mpsc::channel();
         let mut receiver = Some(rx);
-        let mut status = String::new();
-        tx.send((false, "Em andamento")).unwrap();
+        let mut status = None;
+        tx.send((false, "Em andamento".into())).unwrap();
         assert!(poll_export(&mut receiver, &mut status).is_none());
         assert!(receiver.is_some());
-        assert_eq!(status, "Em andamento");
+        assert_eq!(status.as_deref(), Some("Em andamento"));
+    }
+
+    #[test]
+    fn rejects_an_export_longer_than_the_configured_limit_before_opening_the_picker() {
+        let mut viewer = playback_test_viewer();
+        viewer.playback_start = "2026-01-01 00:00:00".into();
+        viewer.playback_end = "2026-01-01 01:00:01".into();
+        let ctx = egui::Context::default();
+        assert!(viewer.start_export(&ctx).unwrap_err().contains("60 min"));
+        viewer.export_max_minutes = 90;
+        assert!(viewer
+            .start_export(&ctx)
+            .unwrap_err()
+            .contains("câmera na grade"));
+        assert!(viewer.export_result.is_none());
     }
 
     #[test]
@@ -4026,6 +4401,8 @@ mod tests {
         std::fs::write(&path, old).unwrap();
         let settings: LocalConfig = config::parse(br#"{
             "playback_cache_seconds": 15,
+            "playback_disk_cache_mb": 750,
+            "export_max_minutes": 90,
             "equipment": [
                 {"id":"b","name":"B","brand":"Intelbras","host":"b.example","port":554,"username":"viewer","channels":4},
                 {"id":"a","name":"A","brand":"Hikvision","host":"a.example","port":554,"username":"viewer","channels":4}
@@ -4036,6 +4413,8 @@ mod tests {
         let snapshot = config_snapshot(
             &settings.equipment,
             settings.playback_cache_seconds,
+            settings.playback_disk_cache_mb,
+            settings.export_max_minutes,
             &settings.passwords.unwrap(),
         );
         config::export(&exported, &snapshot).unwrap();
@@ -4045,6 +4424,8 @@ mod tests {
         let pending = viewer.pending_config_import.take().unwrap();
         viewer.apply_config_import(&path, pending).unwrap();
         assert_eq!(viewer.playback_cache_seconds, 15);
+        assert_eq!(viewer.playback_disk_cache_mb, 750);
+        assert_eq!(viewer.export_max_minutes, 90);
         assert_eq!(
             viewer
                 .equipment
@@ -4060,6 +4441,8 @@ mod tests {
         assert!(viewer.discovery_started);
         let reloaded = config::read_import::<Equipment>(&path).unwrap();
         assert_eq!(reloaded.passwords, snapshot.passwords);
+        assert_eq!(reloaded.playback_disk_cache_mb, 750);
+        assert_eq!(reloaded.export_max_minutes, 90);
         let copied = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -4088,6 +4471,8 @@ mod tests {
         std::fs::write(&path, legacy).unwrap();
         let loaded = config::read_import::<Equipment>(&path).unwrap();
         assert_eq!(loaded.playback_cache_seconds, 7);
+        assert_eq!(loaded.playback_disk_cache_mb, 500);
+        assert_eq!(loaded.export_max_minutes, 60);
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
 
         config::save(&path, &config::Config::new(&loaded.equipment, 18)).unwrap();

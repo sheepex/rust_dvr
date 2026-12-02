@@ -1,12 +1,13 @@
 [package]
 name = "rustdvr"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Visualizador desktop de câmeras de DVRs e NVRs por RTSP"
 default-run = "rustdvr"
 license = "GPL-3.0-only"
 
 [dependencies]
+base64 = "0.22"
 eframe = "0.31"
 url = "2"
 serde = { version = "1", features = ["derive"] }
@@ -27,11 +28,11 @@ digest_auth = "0.3"
 roxmltree = "0.20"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 oxvif = "0.18"
+tempfile = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 semver = "1"
 sha2 = "0.10"
-tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

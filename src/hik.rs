@@ -70,8 +70,8 @@ mod tests {
 }
 
 impl H265Rtp {
-    pub fn discard_fragment(&mut self) {
-        self.fragment = None;
+    pub fn discard_fragment(&mut self) -> bool {
+        self.fragment.take().is_some()
     }
 
     pub fn new(code: &str) -> Self {

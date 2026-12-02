@@ -3680,9 +3680,10 @@ dependencies = [
 
 [[package]]
 name = "rustdvr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "digest_auth",
  "directories",
  "eframe",

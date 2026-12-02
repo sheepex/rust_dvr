@@ -214,6 +214,7 @@ mod tests {
             sessions: Default::default(),
             requested_utc: Some(start),
             buffer: Default::default(),
+            window: None,
             prefill_seconds: 1.0,
             onvif_range: Some(format!(
                 "clock={}-{}",
