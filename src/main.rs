@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use eframe::egui;
 mod config;
 mod discovery;
@@ -3379,6 +3381,11 @@ fn main() -> eframe::Result {
         .nth(1)
         .is_some_and(|arg| arg == "--migrar-config")
     {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
         match load_config() {
             Ok(settings) => {
                 println!(
@@ -3397,10 +3404,16 @@ fn main() -> eframe::Result {
             }
         }
     }
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id("visor-dvr")
+        .with_inner_size([1000.0, 600.0]);
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(
+        eframe::icon_data::from_png_bytes(include_bytes!("../packaging/windows/visor-dvr.png"))
+            .expect("invalid embedded Windows window icon"),
+    );
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("visor-dvr")
-            .with_inner_size([1000.0, 600.0]),
+        viewport,
         ..Default::default()
     };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
