@@ -11,6 +11,7 @@ pub const DEFAULT_DISK_CACHE_MB: u32 = 500;
 pub const MIN_DISK_CACHE_MB: u32 = 1;
 pub const MAX_DISK_CACHE_MB: u32 = 100_000;
 pub const DEFAULT_EXPORT_MINUTES: u16 = 60;
+pub const DEFAULT_HARDWARE_DECODING: bool = true;
 pub const MIN_EXPORT_MINUTES: u16 = 1;
 pub const MAX_EXPORT_MINUTES: u16 = 1_440;
 pub const FILE_NAME: &str = "configs.json";
@@ -28,6 +29,10 @@ fn default_export_minutes() -> u16 {
     DEFAULT_EXPORT_MINUTES
 }
 
+fn default_hardware_decoding() -> bool {
+    DEFAULT_HARDWARE_DECODING
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Config<T> {
     #[serde(default = "default_cache_seconds")]
@@ -36,6 +41,8 @@ pub struct Config<T> {
     pub playback_disk_cache_mb: u32,
     #[serde(default = "default_export_minutes")]
     pub export_max_minutes: u16,
+    #[serde(default = "default_hardware_decoding")]
+    pub playback_hardware_decoding: bool,
     pub equipment: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passwords: Option<Passwords>,
@@ -47,6 +54,7 @@ impl<T> Config<T> {
             playback_cache_seconds,
             playback_disk_cache_mb: DEFAULT_DISK_CACHE_MB,
             export_max_minutes: DEFAULT_EXPORT_MINUTES,
+            playback_hardware_decoding: DEFAULT_HARDWARE_DECODING,
             equipment,
             passwords: None,
         }

@@ -164,6 +164,7 @@ fn save_config_at(
     playback_cache_seconds: u16,
     playback_disk_cache_mb: u32,
     export_max_minutes: u16,
+    playback_hardware_decoding: bool,
     passwords: &config::Passwords,
 ) -> Result<(), String> {
     config::save(
@@ -173,6 +174,7 @@ fn save_config_at(
             playback_cache_seconds,
             playback_disk_cache_mb,
             export_max_minutes,
+            playback_hardware_decoding,
             passwords,
         ),
     )
@@ -183,11 +185,13 @@ fn config_snapshot<'a>(
     playback_cache_seconds: u16,
     playback_disk_cache_mb: u32,
     export_max_minutes: u16,
+    playback_hardware_decoding: bool,
     passwords: &config::Passwords,
 ) -> config::Config<&'a [Equipment]> {
     let mut settings = config::Config::new(equipment, playback_cache_seconds);
     settings.playback_disk_cache_mb = playback_disk_cache_mb;
     settings.export_max_minutes = export_max_minutes;
+    settings.playback_hardware_decoding = playback_hardware_decoding;
     settings.passwords = Some(passwords.clone());
     settings
 }
@@ -487,6 +491,7 @@ struct PlaybackRequest {
     progress: playback::Progress,
     requested_utc: Option<jiff::civil::DateTime>,
     prefill_seconds: f64,
+    hardware_decoding: bool,
 }
 
 struct PlaybackSource {
@@ -563,6 +568,7 @@ impl VideoSlot {
             requested_utc: None,
             buffer: Default::default(),
             prefill_seconds: source.request.prefill_seconds,
+            hardware_decoding: source.request.hardware_decoding,
             onvif_range: None,
             window: None,
         });
@@ -943,8 +949,9 @@ struct Viewer {
     playback_cache_seconds: u16,
     playback_disk_cache_mb: u32,
     export_max_minutes: u16,
+    playback_hardware_decoding: bool,
     playback_disk_caches: HashMap<(String, u32), std::sync::Arc<video::DiskCache>>,
-    cache_draft: Option<(u16, u32, u16)>,
+    cache_draft: Option<(u16, u32, u16, bool)>,
     pending_config_import: Option<LocalConfig>,
     pending_equipment_removal: Option<String>,
     export_result: Option<Receiver<(bool, String)>>,
@@ -1020,6 +1027,7 @@ impl Viewer {
             playback_cache_seconds: config.playback_cache_seconds,
             playback_disk_cache_mb: config.playback_disk_cache_mb,
             export_max_minutes: config.export_max_minutes,
+            playback_hardware_decoding: config.playback_hardware_decoding,
             playback_disk_caches: HashMap::new(),
             cache_draft: None,
             pending_config_import: None,
@@ -1071,8 +1079,17 @@ impl Viewer {
         let path = self.config_path();
         let limit = self.playback_disk_cache_mb;
         let export_minutes = self.export_max_minutes;
+        let hardware_decoding = self.playback_hardware_decoding;
         move |equipment, cache, passwords| {
-            save_config_at(&path?, equipment, cache, limit, export_minutes, passwords)
+            save_config_at(
+                &path?,
+                equipment,
+                cache,
+                limit,
+                export_minutes,
+                hardware_decoding,
+                passwords,
+            )
         }
     }
 
@@ -1100,6 +1117,7 @@ impl Viewer {
             settings.playback_cache_seconds,
             settings.playback_disk_cache_mb,
             settings.export_max_minutes,
+            settings.playback_hardware_decoding,
             &passwords,
         )?;
 
@@ -1121,11 +1139,13 @@ impl Viewer {
         self.playback_cache_seconds = settings.playback_cache_seconds;
         self.playback_disk_cache_mb = settings.playback_disk_cache_mb;
         self.export_max_minutes = settings.export_max_minutes;
+        self.playback_hardware_decoding = settings.playback_hardware_decoding;
         self.load_failed = false;
         self.cache_draft = Some((
             self.playback_cache_seconds,
             self.playback_disk_cache_mb,
             self.export_max_minutes,
+            self.playback_hardware_decoding,
         ));
         // Imported addresses are not contacted just by importing the configuration.
         self.discovery_started = true;
@@ -2032,6 +2052,7 @@ impl Viewer {
                     )?;
                     let progress = playback::Progress::new(interval, offset, self.playback_speed);
                     let request = PlaybackRequest {
+                        hardware_decoding: self.playback_hardware_decoding,
                         progress,
                         requested_utc,
                         prefill_seconds,
@@ -2672,6 +2693,7 @@ impl eframe::App for Viewer {
                             self.playback_cache_seconds,
                             self.playback_disk_cache_mb,
                             self.export_max_minutes,
+                            self.playback_hardware_decoding,
                         ));
                         ui.close_menu();
                     }
@@ -3152,7 +3174,9 @@ impl eframe::App for Viewer {
                 });
             }
         });
-        if let Some((mut seconds, mut disk_mb, mut export_minutes)) = self.cache_draft {
+        if let Some((mut seconds, mut disk_mb, mut export_minutes, mut hardware_decoding)) =
+            self.cache_draft
+        {
             let mut open = true;
             let mut save = false;
             let mut cancel = false;
@@ -3164,6 +3188,11 @@ impl eframe::App for Viewer {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    {
+                        ui.checkbox(&mut hardware_decoding, "Usar aceleração de hardware na reprodução");
+                        ui.small("Vale ao iniciar ou reabrir uma reprodução. Se a GPU não for compatível, o vídeo usa a CPU.");
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Buffer de reprodução por câmera");
                         ui.add(egui::DragValue::new(&mut seconds)
@@ -3193,6 +3222,7 @@ impl eframe::App for Viewer {
                             seconds = config::DEFAULT_CACHE_SECONDS;
                             disk_mb = config::DEFAULT_DISK_CACHE_MB;
                             export_minutes = config::DEFAULT_EXPORT_MINUTES;
+                            hardware_decoding = config::DEFAULT_HARDWARE_DECODING;
                         }
                         save = ui.add_enabled(!self.load_failed, egui::Button::new("Salvar")).clicked();
                         cancel = ui.button("Cancelar").clicked();
@@ -3212,6 +3242,7 @@ impl eframe::App for Viewer {
                         seconds,
                         disk_mb,
                         export_minutes,
+                        hardware_decoding,
                         &self.passwords,
                     )
                 });
@@ -3220,6 +3251,7 @@ impl eframe::App for Viewer {
                         self.playback_cache_seconds = seconds;
                         self.playback_disk_cache_mb = disk_mb;
                         self.export_max_minutes = export_minutes;
+                        self.playback_hardware_decoding = hardware_decoding;
                         for cache in self.playback_disk_caches.values() {
                             cache.set_limit(disk_mb);
                         }
@@ -3231,7 +3263,8 @@ impl eframe::App for Viewer {
                     Err(error) => self.status = error,
                 }
             }
-            self.cache_draft = (open && !cancel).then_some((seconds, disk_mb, export_minutes));
+            self.cache_draft =
+                (open && !cancel).then_some((seconds, disk_mb, export_minutes, hardware_decoding));
             if export_config {
                 if let Some(file) = rfd::FileDialog::new()
                     .set_title("Exportar configurações salvas")
@@ -3244,6 +3277,7 @@ impl eframe::App for Viewer {
                         self.playback_cache_seconds,
                         self.playback_disk_cache_mb,
                         self.export_max_minutes,
+                        self.playback_hardware_decoding,
                         &self.passwords,
                     );
                     self.status = match config::export(&file, &snapshot) {
@@ -4490,6 +4524,7 @@ mod tests {
             "playback_cache_seconds": 15,
             "playback_disk_cache_mb": 750,
             "export_max_minutes": 90,
+            "playback_hardware_decoding": false,
             "equipment": [
                 {"id":"b","name":"B","brand":"Intelbras","host":"b.example","port":554,"username":"viewer","channels":4},
                 {"id":"a","name":"A","brand":"Hikvision","host":"a.example","port":554,"username":"viewer","channels":4}
@@ -4502,6 +4537,7 @@ mod tests {
             settings.playback_cache_seconds,
             settings.playback_disk_cache_mb,
             settings.export_max_minutes,
+            settings.playback_hardware_decoding,
             &settings.passwords.unwrap(),
         );
         config::export(&exported, &snapshot).unwrap();
@@ -4513,6 +4549,7 @@ mod tests {
         assert_eq!(viewer.playback_cache_seconds, 15);
         assert_eq!(viewer.playback_disk_cache_mb, 750);
         assert_eq!(viewer.export_max_minutes, 90);
+        assert!(!viewer.playback_hardware_decoding);
         assert_eq!(
             viewer
                 .equipment
@@ -4530,6 +4567,7 @@ mod tests {
         assert_eq!(reloaded.passwords, snapshot.passwords);
         assert_eq!(reloaded.playback_disk_cache_mb, 750);
         assert_eq!(reloaded.export_max_minutes, 90);
+        assert!(!reloaded.playback_hardware_decoding);
         let copied = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -4560,6 +4598,7 @@ mod tests {
         assert_eq!(loaded.playback_cache_seconds, 7);
         assert_eq!(loaded.playback_disk_cache_mb, 500);
         assert_eq!(loaded.export_max_minutes, 60);
+        assert!(loaded.playback_hardware_decoding);
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
 
         config::save(&path, &config::Config::new(&loaded.equipment, 18)).unwrap();

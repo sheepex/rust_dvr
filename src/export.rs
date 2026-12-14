@@ -56,6 +56,7 @@ impl Camera {
             requested_utc: None,
             buffer: Default::default(),
             prefill_seconds: 0.0,
+            hardware_decoding: false,
             onvif_range: None,
             window: None,
         };

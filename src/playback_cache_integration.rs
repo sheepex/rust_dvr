@@ -28,7 +28,9 @@ async fn playback_reuses_cached_video_and_requests_only_the_missing_interval() {
     let ctx = egui::Context::default();
 
     // Build two cached ranges, bridge the hole, then replay the whole range with the DVR gone.
-    for (start, end) in [(0, 2), (4, 6), (0, 6), (0, 6)] {
+    for (start, end, hardware_decoding) in
+        [(0, 2, false), (4, 6, false), (0, 6, true), (0, 6, true)]
+    {
         let interval = playback::Interval::new(
             &format!("2026-01-01 00:00:{start:02}"),
             &format!("2026-01-01 00:00:{end:02}"),
@@ -39,6 +41,7 @@ async fn playback_reuses_cached_video_and_requests_only_the_missing_interval() {
                 progress: playback::Progress::new(interval, 0, playback::Speed::Normal),
                 requested_utc: None,
                 prefill_seconds: 0.5,
+                hardware_decoding,
             },
             brand: Brand::Intelbras,
             channel: 1,
@@ -50,6 +53,7 @@ async fn playback_reuses_cached_video_and_requests_only_the_missing_interval() {
             requested_utc: None,
             buffer: Default::default(),
             prefill_seconds: 0.5,
+            hardware_decoding,
             onvif_range: None,
             window: None,
         };

@@ -9,6 +9,9 @@ use std::time::Duration;
 use std::time::Instant;
 use std::{future::Future, pin::Pin};
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[path = "hardware_video.rs"]
+mod hardware_video;
 #[path = "hik.rs"]
 mod hik;
 #[path = "playback_buffer.rs"]
@@ -137,6 +140,7 @@ mod tests {
             rate: 1.0,
             origin: 0.0,
             prefill_seconds: 10.0,
+            hardware_decoding: false,
             buffer: Default::default(),
         };
         let (source, input) = futures::channel::mpsc::unbounded();
@@ -433,6 +437,7 @@ pub struct PlaybackOptions {
     pub requested_utc: Option<jiff::civil::DateTime>,
     pub buffer: Arc<PlaybackBuffer>,
     pub prefill_seconds: f64,
+    pub hardware_decoding: bool,
     pub onvif_range: Option<String>,
     pub window: Option<PlaybackWindow>,
 }
@@ -453,6 +458,7 @@ struct PlaybackTiming {
     origin: f64,
     buffer: Arc<PlaybackBuffer>,
     prefill_seconds: f64,
+    hardware_decoding: bool,
 }
 
 const ENCODED_BYTES: usize = 32 * 1024 * 1024;
@@ -604,6 +610,7 @@ pub async fn play_cached(
         origin: 0.0,
         buffer: options.buffer.clone(),
         prefill_seconds: options.prefill_seconds,
+        hardware_decoding: options.hardware_decoding,
     };
     let result = with_playback_reserve(Box::pin(input), Some(&timing), |input| {
         decode_demuxed(
@@ -822,6 +829,7 @@ pub async fn run(
                 + opened.origin.unwrap_or(0.0),
             buffer: playback.buffer,
             prefill_seconds: playback.prefill_seconds,
+            hardware_decoding: playback.hardware_decoding,
         }
     });
     if opened.hik && window.is_none() {
@@ -1036,7 +1044,7 @@ async fn read_demuxed(
 }
 
 async fn decode_demuxed(
-    mut input: Input<'_, DemuxedFrame>,
+    input: Input<'_, DemuxedFrame>,
     h264: bool,
     frames: &SyncSender<Event>,
     ctx: &Option<eframe::egui::Context>,
@@ -1044,6 +1052,37 @@ async fn decode_demuxed(
     from: f64,
     require_frame: bool,
 ) -> Result<(), &'static str> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let (input, from, require_frame) = {
+        let mut input = input;
+        if let Some(timing) = playback_timing.filter(|timing| timing.hardware_decoding) {
+            if let Some(decoder) = hardware_video::Decoder::open(h264) {
+                match hardware_video::decode(decoder, &mut input, frames, ctx, timing, from).await {
+                    hardware_video::Attempt::Finished(result) => return result,
+                    hardware_video::Attempt::Fallback(recovery) => {
+                        if let Some(terminal) = recovery.terminal {
+                            input = Box::pin(futures::stream::iter([Err(terminal)]));
+                        }
+                        let prefix = futures::stream::iter(
+                            recovery.replay.into_iter().map(|frame| Ok(frame.encoded())),
+                        );
+                        (
+                            Box::pin(prefix.chain(input)) as Input<'_, DemuxedFrame>,
+                            recovery.last_output.map_or(from, |elapsed| {
+                                from.max(timing.origin + elapsed * timing.rate + 1e-9)
+                            }),
+                            require_frame && recovery.last_output.is_none(),
+                        )
+                    }
+                }
+            } else {
+                (input, from, require_frame)
+            }
+        } else {
+            (input, from, require_frame)
+        }
+    };
+    let mut input = input;
     let mut decoder = rust_h264::decoder::Decoder::new();
     let mut decoder_h265 = rust_h265::Decoder::new().with_display_order();
     let mut last_decoded = Instant::now();

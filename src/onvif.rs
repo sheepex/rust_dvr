@@ -216,6 +216,7 @@ mod tests {
             buffer: Default::default(),
             window: None,
             prefill_seconds: 1.0,
+            hardware_decoding: false,
             onvif_range: Some(format!(
                 "clock={}-{}",
                 start.strftime("%Y%m%dT%H%M%SZ"),
