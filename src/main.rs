@@ -1797,6 +1797,13 @@ impl Viewer {
         }
     }
 
+    fn disconnect_live_slot(&mut self, index: usize) {
+        if self.slots[index].camera.is_some() {
+            self.slots[index].stop();
+            self.status = format!("Quadro {} desconectado.", index + 1);
+        }
+    }
+
     fn connect(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let index = self.selected.ok_or("Selecione um equipamento.")?;
         if self.equipment.get(index).is_none_or(|item| item.disabled) {
@@ -1843,6 +1850,22 @@ impl Viewer {
         self.status = "Conectando…".into();
         if self.expanded_slot.is_none() {
             self.selected_slot = next_slot(self.selected_slot, self.grid_side);
+        }
+        Ok(())
+    }
+
+    fn connect_equipment(&mut self, index: usize, ctx: &egui::Context) -> Result<(), String> {
+        let cameras = self.cameras_for(&self.equipment[index]);
+        if cameras.is_empty() {
+            return Err("Nenhuma câmera disponível neste equipamento.".into());
+        }
+
+        self.select(index);
+        self.expanded_slot = None;
+        self.selected_slot = 0;
+        for camera in cameras.into_iter().take(self.grid_side.pow(2)) {
+            self.channel = camera.channel;
+            self.connect(ctx)?;
         }
         Ok(())
     }
@@ -2900,6 +2923,7 @@ impl eframe::App for Viewer {
                             }
                             ui.heading("Câmeras");
                             ui.separator();
+                            let mut connect_equipment = None;
                             let mut connect_camera = None;
                             let mut disconnect_camera = None;
                             let mut disconnect_all = false;
@@ -2909,7 +2933,7 @@ impl eframe::App for Viewer {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     for (index, item) in self.equipment.iter().enumerate().filter(|(_, item)| !item.disabled) {
-                                        egui::CollapsingHeader::new(self.device_title(item))
+                                        let header = egui::CollapsingHeader::new(self.device_title(item))
                                             .id_salt(("camera_tree", &item.id))
                                             .show(ui, |ui| {
                                                 ui.small(self.device_status(item));
@@ -2959,8 +2983,20 @@ impl eframe::App for Viewer {
                                                     });
                                                 }
                                             });
+                                        if header
+                                            .header_response
+                                            .on_hover_text("Duplo clique para abrir as câmeras na grade.")
+                                            .double_clicked()
+                                        {
+                                            connect_equipment = Some(index);
+                                        }
                                     }
                                 });
+                            if let Some(index) = connect_equipment {
+                                if let Err(error) = self.connect_equipment(index, ctx) {
+                                    self.status = error;
+                                }
+                            }
                             if let Some((index, channel)) = connect_camera {
                                 self.select(index);
                                 self.channel = channel;
@@ -3011,6 +3047,15 @@ impl eframe::App for Viewer {
                                         self.selected_slot = index;
                                         self.expanded_slot = toggle_expanded(expanded, index);
                                     }
+                                    if self.selected_slot == index
+                                        && (!ctx.wants_keyboard_input() || response.has_focus())
+                                        && !ui.memory(|memory| memory.any_popup_open())
+                                        && ui.input_mut(|input| {
+                                            input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                                        })
+                                    {
+                                        self.disconnect_live_slot(index);
+                                    }
                                     response.context_menu(|ui| {
                                         image_scale_menu(ui, &mut self.slots[index], rect);
                                         if self.slots[index].secondary.is_some() {
@@ -3035,13 +3080,12 @@ impl eframe::App for Viewer {
                                         if ui
                                             .add_enabled(
                                                 self.slots[index].camera.is_some(),
-                                                egui::Button::new("Desconectar"),
+                                                    egui::Button::new("Desconectar")
+                                                        .shortcut_text("Delete"),
                                             )
                                             .clicked()
                                         {
-                                            self.slots[index].stop();
-                                            self.status =
-                                                format!("Quadro {} desconectado.", index + 1);
+                                            self.disconnect_live_slot(index);
                                             ui.close_menu();
                                         }
                                         if ui
@@ -3806,6 +3850,36 @@ mod tests {
         viewer.open_playback_tab(|| "2024-03-02T12:17:00-03:00[-03:00]".parse().unwrap());
         assert_eq!(viewer.playback_start, "2024-03-02 07:30:00");
         assert_eq!(viewer.playback_end, "2024-03-02 12:17:00");
+    }
+
+    #[test]
+    fn delete_disconnects_only_the_selected_live_slot() {
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut viewer = playback_test_viewer();
+        viewer.discovery_started = true;
+        viewer.selected_slot = 2;
+        let camera = ("dvr".to_owned(), 1);
+        viewer.slots[0].camera = Some(camera.clone());
+        viewer.slots[2].camera = Some(camera.clone());
+
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut viewer, ctx, &mut frame),
+        );
+
+        assert_eq!(viewer.slots[2].camera, None);
+        assert_eq!(viewer.slots[0].camera, Some(camera));
+        assert_eq!(viewer.selected_slot, 2);
     }
 
     #[test]
